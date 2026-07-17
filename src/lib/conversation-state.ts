@@ -6,6 +6,7 @@ import type {
   TurnContext,
   UnsentToolResult,
 } from './tool-types.js';
+import { normalizeToolInputOrRaw } from './tool-executor.js';
 import { normalizeInputToArray } from './turn-context.js';
 
 /**
@@ -108,20 +109,32 @@ export async function toolRequiresApproval<TTools extends readonly Tool[]>(
   context: TurnContext,
   callLevelCheck?: (toolCall: ParsedToolCall<TTools[number]>, context: TurnContext) => boolean | Promise<boolean>
 ): Promise<boolean> {
+  // Resolve the matched tool first so we can normalize arguments through its
+  // inputSchema before any function-form approval predicate runs (issue #520).
+  // Pending calls are JSON-persisted, so we cannot parse-once-and-thread;
+  // apply the same deterministic schema here that execute-time validation uses.
+  const tool = tools.find(t => t.function.name === toolCall.name);
+  const normalizedArguments = tool?.function.inputSchema
+    ? normalizeToolInputOrRaw(tool.function.inputSchema, toolCall.arguments)
+    : toolCall.arguments;
+  const normalizedToolCall =
+    normalizedArguments === toolCall.arguments
+      ? toolCall
+      : { ...toolCall, arguments: normalizedArguments as typeof toolCall.arguments };
+
   // Call-level check takes precedence
   if (callLevelCheck) {
-    return callLevelCheck(toolCall, context);
+    return callLevelCheck(normalizedToolCall, context);
   }
 
   // Fall back to tool-level setting
-  const tool = tools.find(t => t.function.name === toolCall.name);
   if (!tool) return false;
 
   const requireApproval = tool.function.requireApproval;
 
-  // If it's a function, call it with the tool's arguments and context
+  // If it's a function, call it with schema-normalized arguments and context
   if (typeof requireApproval === 'function') {
-    return requireApproval(toolCall.arguments, context);
+    return requireApproval(normalizedArguments as never, context);
   }
 
   // Otherwise treat as boolean

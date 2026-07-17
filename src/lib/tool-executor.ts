@@ -115,6 +115,17 @@ export function validateToolInput<T>(schema: $ZodType<T>, args: unknown): T {
 }
 
 /**
+ * Normalize tool input through a Zod schema without throwing.
+ * On success returns the schema output (defaults/coercions/transforms applied).
+ * On failure returns the original args unchanged so approval predicates can
+ * still run; invalid args will fail later at execute-time validation.
+ */
+export function normalizeToolInputOrRaw<T>(schema: $ZodType<T>, args: unknown): T | unknown {
+  const result = z4.safeParse(schema, args);
+  return result.success ? result.data : args;
+}
+
+/**
  * Validate tool output against Zod schema
  * @throws ZodError if validation fails
  */
