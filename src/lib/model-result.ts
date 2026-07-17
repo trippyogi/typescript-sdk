@@ -995,19 +995,31 @@ export class ModelResult<
         if (loadedState) {
           this.currentState = loadedState;
 
-          // Check if we're resuming from awaiting_approval with decisions
-          if (loadedState.status === 'awaiting_approval' &&
-              (this.approvedToolCalls.length > 0 || this.rejectedToolCalls.length > 0)) {
-            // Initialize context store before resuming so tools have access
-            if (this.options.context !== undefined) {
-              const approvalContext: TurnContext = { numberOfTurns: 0 };
-              const resolvedCtx = await resolveContext(this.options.context, approvalContext);
-              this.contextStore = new ToolContextStore(resolvedCtx);
-            }
+          // Resuming a conversation that was paused for human approval.
+          // Status — not the presence of a decision — decides whether we are
+          // in the resume path. Empty approve/reject arrays must not fall
+          // through to in_progress + a fresh model request (issue #517).
+          if (loadedState.status === 'awaiting_approval') {
+            const hasDecision =
+              this.approvedToolCalls.length > 0 || this.rejectedToolCalls.length > 0;
 
             this.isResumingFromApproval = true;
-            await this.processApprovalDecisions();
-            return; // Skip normal initialization, we're resuming
+
+            if (hasDecision) {
+              // Initialize context store before resuming so tools have access
+              if (this.options.context !== undefined) {
+                const approvalContext: TurnContext = { numberOfTurns: 0 };
+                const resolvedCtx = await resolveContext(this.options.context, approvalContext);
+                this.contextStore = new ToolContextStore(resolvedCtx);
+              }
+
+              await this.processApprovalDecisions();
+              return; // Decisions processed (may still be awaiting if partial)
+            }
+
+            // No decision supplied: leave the conversation exactly as loaded.
+            // Do NOT save (no status change) and do NOT issue a model request.
+            return;
           }
 
           // Check for interruption flag and handle
@@ -1355,10 +1367,25 @@ export class ModelResult<
   }
 
   /**
+   * Throw a clear error when a still-paused conversation is consumed via
+   * getText/getResponse/stream APIs instead of inspected or decided.
+   */
+  private assertNotAwaitingApproval(): void {
+    if (this.currentState?.status === 'awaiting_approval') {
+      throw new Error(
+        'Conversation is awaiting approval. Resolve the pending tool call(s) by ' +
+          'passing approveToolCalls/rejectToolCalls, or inspect them via ' +
+          'getPendingToolCalls()/requiresApproval() before calling getText()/getResponse()/stream APIs.',
+      );
+    }
+  }
+
+  /**
    * Internal helper to get the text after tool execution
    */
   private async getTextInternal(): Promise<string> {
     await this.executeToolsIfNeeded();
+    this.assertNotAwaitingApproval();
 
     if (!this.finalResponse) {
       throw new Error('Response not available');
@@ -1387,6 +1414,7 @@ export class ModelResult<
    */
   async getResponse(): Promise<models.OpenResponsesResult> {
     await this.executeToolsIfNeeded();
+    this.assertNotAwaitingApproval();
 
     if (!this.finalResponse) {
       throw new Error('Response not available');
@@ -1403,6 +1431,7 @@ export class ModelResult<
   getFullResponsesStream(): AsyncIterableIterator<ResponseStreamEvent<InferToolEventsUnion<TTools>, InferToolOutputsUnion<TTools>>> {
     return async function* (this: ModelResult<TTools>) {
       await this.initStream();
+      this.assertNotAwaitingApproval();
 
       if (!this.reusableStream && !this.finalResponse) {
         throw new Error('Stream not initialized');
@@ -1436,6 +1465,7 @@ export class ModelResult<
   getTextStream(): AsyncIterableIterator<string> {
     return async function* (this: ModelResult<TTools>) {
       await this.initStream();
+      this.assertNotAwaitingApproval();
 
       if (!this.reusableStream && !this.finalResponse) {
         throw new Error('Stream not initialized');
@@ -1477,6 +1507,7 @@ export class ModelResult<
   getItemsStream(): AsyncIterableIterator<StreamableOutputItem> {
     return async function* (this: ModelResult<TTools>) {
       await this.initStream();
+      this.assertNotAwaitingApproval();
 
       if (!this.reusableStream && !this.finalResponse) {
         throw new Error('Stream not initialized');
